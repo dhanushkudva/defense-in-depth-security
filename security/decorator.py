@@ -54,6 +54,7 @@ class VerifiedIdentity:
     client_id: str | None = None
     role: str | None = None
     network_id: str | None = None
+    capabilities: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if type(self.authenticated) is not bool:
@@ -66,6 +67,13 @@ class VerifiedIdentity:
             validate_identifier(self.role, field_name="role")
         if self.network_id is not None:
             validate_client_id(self.network_id, field_name="network_id")
+        if type(self.capabilities) is not frozenset:
+            raise TypeError(
+                "capabilities must be an exact frozenset[str], "
+                f"got {type(self.capabilities).__name__}."
+            )
+        for cap in self.capabilities:
+            validate_identifier(cap, field_name="capability")
 
 
 def validate_log_hmac_key(key: object) -> bytes:
@@ -213,6 +221,7 @@ def secure_action(
     circuit_breaker: CircuitBreaker | None = None,
     unauth_rate_limiter: UnauthenticatedRateLimiter | None = None,
     log_hmac_key: bytes | None = None,
+    required_capability: str | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a synchronous function with layered Defense-in-Depth controls.
 
@@ -229,12 +238,16 @@ def secure_action(
             for HMAC-SHA256 audit log fingerprints. Falls back to the
             ``SECURITY_LOG_HMAC_KEY`` environment variable, or an ephemeral
             CSPRNG key when neither is configured.
+        required_capability: Optional explicit capability/scope that must be
+            present on ``VerifiedIdentity.capabilities`` (least privilege).
+            Never read from untrusted request payloads.
 
     Raises:
         TypeError: If arguments have invalid types or a coroutine function is
             decorated.
-        ValueError: If ``expected_action`` or ``log_hmac_key`` is invalid, or
-            a supplied ``circuit_breaker`` conflicts with ``policy``.
+        ValueError: If ``expected_action``, ``required_capability``, or
+            ``log_hmac_key`` is invalid, or a supplied ``circuit_breaker``
+            conflicts with ``policy``.
     """
     if not isinstance(policy, SecurityPolicy):
         raise TypeError(
@@ -242,6 +255,11 @@ def secure_action(
             f"got {type(policy).__name__}."
         )
     bound_action = validate_identifier(expected_action, field_name="expected_action")
+    bound_capability = (
+        validate_identifier(required_capability, field_name="required_capability")
+        if required_capability is not None
+        else None
+    )
     audit_hmac_key = _resolve_log_hmac_key(log_hmac_key)
 
     if circuit_breaker is None:
@@ -502,7 +520,30 @@ def secure_action(
                 )
                 return _build_forbidden()
 
-            # 8. Reset failure tracking atomically (guarded against epoch/OPEN races).
+            # 8. Enforce explicit capability/scope (least privilege, server-verified only).
+            if bound_capability is not None and bound_capability not in identity.capabilities:
+                fail_result = breaker.record_failure_atomic(
+                    client_id,
+                    expected_epoch=check_result.epoch,
+                )
+                _log_event(
+                    logging.WARNING,
+                    "failure",
+                    hmac_key=audit_hmac_key,
+                    operation=operation_name,
+                    expected_action=bound_action,
+                    client_id=client_id,
+                    role=identity.role,
+                    reason=(
+                        "insufficient_capability_circuit_opened"
+                        if fail_result.just_opened
+                        else "insufficient_capability"
+                    ),
+                    failures=fail_result.failures,
+                )
+                return _build_forbidden()
+
+            # 9. Reset failure tracking atomically (guarded against epoch/OPEN races).
             breaker.record_success_atomic(
                 client_id,
                 expected_epoch=check_result.epoch,
@@ -522,6 +563,7 @@ def secure_action(
         # Expose only immutable policy metadata; never leak the mutable breaker.
         wrapper.policy = policy  # type: ignore[attr-defined]
         wrapper.expected_action = bound_action  # type: ignore[attr-defined]
+        wrapper.required_capability = bound_capability  # type: ignore[attr-defined]
         return wrapper
 
     return decorator

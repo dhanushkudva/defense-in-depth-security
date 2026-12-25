@@ -36,6 +36,29 @@ Applications commonly suffer from three interrelated authorization weaknesses:
 | **Integrity** | Uses a `@dataclass(frozen=True)` `SecurityPolicy` with exact-type validation (`type(x) is ...`), strict ASCII identifier regexes, safe numeric bounds (handling `OverflowError`, `NaN`, `Inf`), immutable request snapshots, and canonical JSON HMAC-SHA256 signing/verification using `hmac.compare_digest()`. | `security/policy.py`, `security/signer.py` |
 | **Availability** | Uses a thread-safe, bounded `CircuitBreaker` (with atomic state transitions, epoch guards, `HALF_OPEN` single-probe recovery, and read-only config properties) plus a separate `UnauthenticatedRateLimiter` keyed by trusted network identity (with a fail-safe dedicated bucket when network identity is unavailable). | `security/circuit_breaker.py` |
 
+## Layered Architecture (`security/layers/`)
+
+The repository implements three composable Defense-in-Depth layers reusing the existing core modules (zero duplication):
+
+| Layer | Module | Responsibility |
+| :--- | :--- | :--- |
+| **Network** | `security/layers/network.py` | Thread-safe, bounded `SourceRateLimiter` (default **5 requests / 10s** per validated source via `time.monotonic()`) executed **before** authentication. Single-process in-memory only. |
+| **Host** | `security/layers/host.py` | Boot-time `validate_host_environment()` / `assert_host_ready()`: rejects `DEBUG=True` when `APP_ENV=production`, checks required security env vars, validates keys via `ConfigVault`, `PayloadSigner`, and `validate_log_hmac_key`, and fails closed with `exit_code=1` without printing secrets. |
+| **Application** | `security/layers/application.py` | `secure_layered_action()` composes `SourceRateLimiter` → AuthN → `secure_action` with an explicit, mandatory `required_capability` (least privilege; never trusted from `request`). |
+
+### Request Execution Order
+
+1. **Host Layer (at startup):** `validate_host_environment()` must return `ok=True` (`exit_code=0`).
+2. **Network Layer:** `SourceRateLimiter.check_source(source_id)` → `429 rate_limit_exceeded` (or `400 invalid_source`) **before** authentication runs.
+3. **Authentication Resolution:** `identity_provider()` (e.g., `AuthService.verify_session(token)`).
+4. **Request Validation & Freeze:** Recursive immutable snapshot (`MappingProxyType` / `tuple` / `frozenset`).
+5. **AuthN & Active Session:** `401 unauthenticated` / `401 inactive_session`.
+6. **Per-Client Circuit Breaker:** Atomic check + `HALF_OPEN` single probe → `429 circuit_open`.
+7. **Bound Action, RBAC & Capability:** `expected_action` match + policy allowlist + role + explicit `required_capability` → uniform generic `403 forbidden`.
+8. **Protected Operation:** Runs with immutable snapshot and emits secret-free JSON audit log.
+
+See [THREAT_MODEL.md](THREAT_MODEL.md) for assets, trust boundaries, threats, the weak link in the previous architecture, mitigations, and residual risks.
+
 ## Defense-in-Depth Architecture
 
 ```mermaid
@@ -82,10 +105,15 @@ defense-in-depth/
 │   ├── __init__.py          # Public exports
 │   ├── policy.py            # Frozen SecurityPolicy and shared exact-type validators
 │   ├── circuit_breaker.py   # CircuitBreaker (HALF_OPEN, LRU) & UnauthenticatedRateLimiter
-│   ├── decorator.py         # VerifiedIdentity, secure_action, immutable snapshots, JSON logging
+│   ├── decorator.py         # VerifiedIdentity (+capabilities), secure_action, JSON logging
 │   ├── vault.py             # Fernet encryption-at-rest ConfigVault for JSON configs
 │   ├── signer.py            # Canonical JSON HMAC-SHA256 PayloadSigner
-│   └── auth.py              # scrypt password hashing & opaque server-side AuthService
+│   ├── auth.py              # scrypt password hashing & opaque server-side AuthService
+│   └── layers/
+│       ├── __init__.py      # Layered control exports
+│       ├── network.py       # Pre-auth SourceRateLimiter (5 req / 10s, bounded)
+│       ├── host.py          # Boot-time APP_ENV / DEBUG / vault key validation
+│       └── application.py   # secure_layered_action (network + capability least privilege)
 │
 ├── tests/
 │   ├── __init__.py
@@ -94,12 +122,15 @@ defense-in-depth/
 │   ├── test_decorator.py    # Identity isolation, spoofing, freezing, rate limiting, JSON logs
 │   ├── test_vault.py        # Fernet round trips, file persistence, tamper/missing-key recovery
 │   ├── test_signer.py       # Canonical signing, tamper/wrong-key checks, recovery, safe logs
-│   └── test_auth.py         # scrypt hashing, token hashing, expiry, logout, 401 vs 403, logs
+│   ├── test_auth.py         # scrypt hashing, token hashing, expiry, logout, 401 vs 403, logs
+│   └── test_layers.py       # Network pre-auth limit, host boot checks, capabilities, integration
 │
 ├── examples/
 │   ├── demo.py              # Runnable walkthrough of layered decorator defenses
-│   └── auth_demo.py         # Runnable walkthrough of AuthN (401) vs AuthZ (403)
+│   ├── auth_demo.py         # Runnable walkthrough of AuthN (401) vs AuthZ (403)
+│   └── demo_layers.py       # Runnable walkthrough of Network, Host & Application layers
 │
+├── THREAT_MODEL.md          # Assets, trust boundaries, threats, weak link & residual risks
 ├── .env.example             # Placeholder-only environment variable template
 ├── README.md
 ├── requirements.txt
@@ -126,6 +157,8 @@ Copy `.env.example` to `.env` (already excluded by `.gitignore`) or export these
 
 | Variable | Module | Format / Requirement |
 | :--- | :--- | :--- |
+| `APP_ENV` | `security/layers/host.py` | Required startup environment (`production`, `staging`, `development`, or `test`). |
+| `DEBUG` | `security/layers/host.py` | Boolean flag (`true`/`false`/`1`/`0`/`yes`/`no`); **must not be `True` in `production`**. |
 | `SECURITY_VAULT_KEY` | `security/vault.py` | URL-safe base64-encoded 32-byte Fernet key (`Fernet.generate_key()`). |
 | `SECURITY_SIGNER_KEY` | `security/signer.py` | Dedicated secret string, at least 32 UTF-8 bytes (separate from vault/log keys). |
 | `SECURITY_LOG_HMAC_KEY` | `security/decorator.py` | Optional dedicated secret string, at least 32 UTF-8 bytes (falls back to ephemeral CSPRNG key). |
@@ -143,9 +176,10 @@ python -c "import secrets; print('SECURITY_LOG_HMAC_KEY=' + secrets.token_urlsaf
 ```bash
 python examples/demo.py
 python examples/auth_demo.py
+python examples/demo_layers.py
 ```
 
-Both demos use a simulated monotonic clock helper so cooldown, `HALF_OPEN` recovery, and session expiration complete immediately.
+All three demos use a simulated monotonic clock helper so rate-limit windows, cooldown recovery, and session expiration complete immediately.
 
 ## How to Execute Tests
 
@@ -153,7 +187,7 @@ Both demos use a simulated monotonic clock helper so cooldown, `HALF_OPEN` recov
 python -m pytest -v
 ```
 
-All **108** automated tests verify exact-type policy validation, `OverflowError`/`NaN`/`Inf` rejection, `client_id` whitespace/control-char rejection, untrusted request-claim isolation, action-spoofing protection, recursive request freezing, `UnauthenticatedRateLimiter` (including fail-safe unknown-network bucketing), atomic `CircuitBreaker` transitions, `HALF_OPEN` single-probe concurrency, epoch race protection, bounded LRU eviction, log throttling, HMAC-SHA256 key validation and fingerprint consistency, structured JSON injection escaping, shared breakers, exception propagation, Fernet encryption-at-rest (`ConfigVault`), deterministic HMAC-SHA256 payload signing/verification (`PayloadSigner`), and `scrypt` password hashing + opaque server-side sessions (`AuthService`, 401 vs. 403).
+All **115** automated tests verify exact-type policy validation, `OverflowError`/`NaN`/`Inf` rejection, `client_id` whitespace/control-char rejection, untrusted request-claim isolation, action-spoofing protection, recursive request freezing, `UnauthenticatedRateLimiter` (including fail-safe unknown-network bucketing), atomic `CircuitBreaker` transitions, `HALF_OPEN` single-probe concurrency, epoch race protection, bounded LRU eviction, log throttling, HMAC-SHA256 key validation and fingerprint consistency, structured JSON injection escaping, shared breakers, exception propagation, Fernet encryption-at-rest (`ConfigVault`), deterministic HMAC-SHA256 payload signing/verification (`PayloadSigner`), `scrypt` password hashing + opaque server-side sessions (`AuthService`, 401 vs. 403), and the Network/Host/Application layered controls (`SourceRateLimiter` pre-auth gating, boot-time `DEBUG=True` rejection, capability least privilege).
 
 ## Example Input and Output
 
@@ -308,6 +342,10 @@ INFO | security.decorator | {"event":"authorization_success","operation":"main.<
   - `login()` runs a dummy `scrypt` check for unknown users to reduce timing differences, but does **not** yet enforce its own per-account/IP brute-force lockout, MFA, or password-complexity rules beyond length bounds (`1–1024`).
   - Keeping revoked session hashes until eviction lets `verify_session()` distinguish `inactive_session` from `unknown_session_token` for educational clarity, while returning the same `401` class.
   - `scrypt` parameters (`n=2**14, r=8, p=1`, ~16 MiB) are balanced for educational demos and fast tests; tune upward per OWASP recommendations for production workloads.
+- **Layered Controls Caveats (`security/layers/`):**
+  - `SourceRateLimiter` stores state in process memory (single-process only); multi-worker deployments require Redis or edge/WAF rate limiting.
+  - `validate_host_environment()` confirms env-var presence and cryptographic key format only—it does **not** prove secrets are securely stored at rest (use a KMS/HSM/Secrets Manager in production).
+  - See [THREAT_MODEL.md](THREAT_MODEL.md) for full residual risk analysis.
 - **Not production-ready:** Missing distributed state, automated key rotation (`MultiFernet` / `kid` tagging), asymmetric signing, MFA/login throttling, async support, and SIEM/OpenTelemetry integration.
 
 ## Future Improvements

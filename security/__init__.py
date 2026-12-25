@@ -17,6 +17,15 @@ from .circuit_breaker import (
     UnauthenticatedRateLimiter,
 )
 from .decorator import VerifiedIdentity, secure_action
+from .layers import (
+    DEFAULT_REQUIRED_ENV_VARS,
+    HostConfigurationError,
+    HostStartupResult,
+    SourceRateLimiter,
+    assert_host_ready,
+    secure_layered_action,
+    validate_host_environment,
+)
 from .policy import SecurityPolicy
 from .signer import (
     PayloadSigner,
@@ -41,8 +50,11 @@ __all__ = [
     "CircuitCheckResult",
     "CircuitState",
     "ConfigVault",
+    "DEFAULT_REQUIRED_ENV_VARS",
     "DuplicateUserError",
     "FailureRecordResult",
+    "HostConfigurationError",
+    "HostStartupResult",
     "PasswordPolicyError",
     "PayloadSigner",
     "RateLimitResult",
@@ -51,6 +63,7 @@ __all__ = [
     "SignerError",
     "SignerKeyError",
     "SignerSerializationError",
+    "SourceRateLimiter",
     "UnauthenticatedRateLimiter",
     "VAULT_KEY_ENV_VAR",
     "VaultDecryptionError",
@@ -58,7 +71,10 @@ __all__ = [
     "VaultKeyError",
     "VaultSerializationError",
     "VerifiedIdentity",
+    "assert_host_ready",
     "hash_password",
     "secure_action",
+    "secure_layered_action",
+    "validate_host_environment",
     "verify_password",
 ]
