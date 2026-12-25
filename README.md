@@ -18,7 +18,7 @@ Single-layer authorization checks fail when policies are mutated, callers spoof 
 6. Default-deny policy check and RBAC role enforcement returning uniform generic `403` responses
 7. Structured JSON audit logging (`ensure_ascii=True`) with keyed **HMAC-SHA256** client/network fingerprints (`log_hmac_key` / `SECURITY_LOG_HMAC_KEY` / ephemeral CSPRNG fallback) and throttled open-circuit logging
 
-Zero external runtime dependencies are required; only Python's standard library is used for `security/`, and `pytest` is used for automated testing.
+`cryptography` is used for Fernet encryption at rest (`security/vault.py`); all other modules rely strictly on Python's standard library, and `pytest` is used for automated testing.
 
 ## Problem Statement
 
@@ -32,8 +32,8 @@ Applications commonly suffer from three interrelated authorization weaknesses:
 
 | Pillar | How This Project Demonstrates It | Module |
 | :--- | :--- | :--- |
-| **Confidentiality** | Enforces RBAC strictly from server-verified `VerifiedIdentity`, ignores untrusted request claims, binds functions to `expected_action`, returns uniform `403` payloads, and pseudonymizes identifiers with keyed HMAC-SHA256 in JSON logs. | `security/decorator.py` |
-| **Integrity** | Uses a `@dataclass(frozen=True)` `SecurityPolicy` with exact-type validation (`type(x) is ...`), strict ASCII identifier regexes, safe numeric bounds (handling `OverflowError`, `NaN`, `Inf`), and immutable request snapshots. | `security/policy.py` |
+| **Confidentiality** | Enforces RBAC strictly from server-verified `VerifiedIdentity`, ignores untrusted request claims, binds functions to `expected_action`, returns uniform `403` payloads, encrypts JSON configuration at rest via Fernet, and pseudonymizes identifiers with keyed HMAC-SHA256 in JSON logs. | `security/decorator.py`, `security/vault.py` |
+| **Integrity** | Uses a `@dataclass(frozen=True)` `SecurityPolicy` with exact-type validation (`type(x) is ...`), strict ASCII identifier regexes, safe numeric bounds (handling `OverflowError`, `NaN`, `Inf`), immutable request snapshots, and canonical JSON HMAC-SHA256 signing/verification using `hmac.compare_digest()`. | `security/policy.py`, `security/signer.py` |
 | **Availability** | Uses a thread-safe, bounded `CircuitBreaker` (with atomic state transitions, epoch guards, `HALF_OPEN` single-probe recovery, and read-only config properties) plus a separate `UnauthenticatedRateLimiter` keyed by trusted network identity (with a fail-safe dedicated bucket when network identity is unavailable). | `security/circuit_breaker.py` |
 
 ## Defense-in-Depth Architecture
@@ -61,17 +61,22 @@ defense-in-depth/
 │   ├── __init__.py          # Public exports
 │   ├── policy.py            # Frozen SecurityPolicy and shared exact-type validators
 │   ├── circuit_breaker.py   # CircuitBreaker (HALF_OPEN, LRU) & UnauthenticatedRateLimiter
-│   └── decorator.py         # VerifiedIdentity, secure_action, immutable snapshots, JSON logging
+│   ├── decorator.py         # VerifiedIdentity, secure_action, immutable snapshots, JSON logging
+│   ├── vault.py             # Fernet encryption-at-rest ConfigVault for JSON configs
+│   └── signer.py            # Canonical JSON HMAC-SHA256 PayloadSigner
 │
 ├── tests/
 │   ├── __init__.py
 │   ├── test_policy.py       # Policy validation, exact types, bounds, OverflowError, immutability
 │   ├── test_circuit_breaker.py  # Atomic transitions, HALF_OPEN, epoch races, LRU, concurrency
-│   └── test_decorator.py    # Identity isolation, spoofing, freezing, rate limiting, JSON logs
+│   ├── test_decorator.py    # Identity isolation, spoofing, freezing, rate limiting, JSON logs
+│   ├── test_vault.py        # Fernet round trips, file persistence, tamper/missing-key recovery
+│   └── test_signer.py       # Canonical signing, tamper/wrong-key checks, recovery, safe logs
 │
 ├── examples/
 │   └── demo.py              # Runnable walkthrough of all hardened scenarios
 │
+├── .env.example             # Placeholder-only environment variable template
 ├── README.md
 ├── requirements.txt
 └── .gitignore
@@ -91,6 +96,24 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
+### Environment Variables
+
+Copy `.env.example` to `.env` (already excluded by `.gitignore`) or export these separate keys in your environment before using `ConfigVault`, `PayloadSigner`, or cross-restart audit log correlation:
+
+| Variable | Module | Format / Requirement |
+| :--- | :--- | :--- |
+| `SECURITY_VAULT_KEY` | `security/vault.py` | URL-safe base64-encoded 32-byte Fernet key (`Fernet.generate_key()`). |
+| `SECURITY_SIGNER_KEY` | `security/signer.py` | Dedicated secret string, at least 32 UTF-8 bytes (separate from vault/log keys). |
+| `SECURITY_LOG_HMAC_KEY` | `security/decorator.py` | Optional dedicated secret string, at least 32 UTF-8 bytes (falls back to ephemeral CSPRNG key). |
+
+Generate keys locally without committing them:
+
+```bash
+python -c "from cryptography.fernet import Fernet; print('SECURITY_VAULT_KEY=' + Fernet.generate_key().decode())"
+python -c "import secrets; print('SECURITY_SIGNER_KEY=' + secrets.token_urlsafe(32))"
+python -c "import secrets; print('SECURITY_LOG_HMAC_KEY=' + secrets.token_urlsafe(32))"
+```
+
 ## How to Run the Demo
 
 ```bash
@@ -105,7 +128,7 @@ The demo uses a simulated monotonic clock helper so the 30-second cooldown and `
 python -m pytest -v
 ```
 
-All **91** automated tests verify exact-type policy validation, `OverflowError`/`NaN`/`Inf` rejection, `client_id` whitespace/control-char rejection, untrusted request-claim isolation, action-spoofing protection, recursive request freezing, `UnauthenticatedRateLimiter` (including fail-safe unknown-network bucketing), atomic `CircuitBreaker` transitions, `HALF_OPEN` single-probe concurrency, epoch race protection, bounded LRU eviction, log throttling, HMAC-SHA256 key validation and fingerprint consistency, structured JSON injection escaping, shared breakers, and exception propagation.
+All **101** automated tests verify exact-type policy validation, `OverflowError`/`NaN`/`Inf` rejection, `client_id` whitespace/control-char rejection, untrusted request-claim isolation, action-spoofing protection, recursive request freezing, `UnauthenticatedRateLimiter` (including fail-safe unknown-network bucketing), atomic `CircuitBreaker` transitions, `HALF_OPEN` single-probe concurrency, epoch race protection, bounded LRU eviction, log throttling, HMAC-SHA256 key validation and fingerprint consistency, structured JSON injection escaping, shared breakers, exception propagation, Fernet encryption-at-rest (`ConfigVault`), and deterministic HMAC-SHA256 payload signing/verification (`PayloadSigner`).
 
 ## Example Input and Output
 
@@ -142,6 +165,24 @@ verified_admin = VerifiedIdentity(
 )
 
 result = delete_user({"action": "delete_user"}, identity=verified_admin, target_user="user-42")
+```
+
+### Encryption at Rest (`ConfigVault`) & Integrity Signing (`PayloadSigner`)
+
+```python
+from security import ConfigVault, PayloadSigner
+
+# Keys are loaded automatically from SECURITY_VAULT_KEY and SECURITY_SIGNER_KEY.
+vault = ConfigVault()
+signer = PayloadSigner()
+
+config = {"required_roles": ["admin"], "protected_actions": ["delete_user"]}
+signature = signer.sign(config)
+token = vault.encrypt_config(config)
+vault.save_encrypted("config.enc", config)
+
+loaded = vault.load_encrypted("config.enc")
+assert signer.verify(loaded, signature) is True
 ```
 
 ### Actual Demo Output
@@ -215,7 +256,11 @@ INFO | security.decorator | {"event":"authorization_success","operation":"main.<
 - **Per-policy role set:** One `SecurityPolicy` maps one `required_roles` set to `protected_actions` rather than a per-action role matrix.
 - **Shared unknown-network contention:** If upstream middleware fails to supply a trusted `network_id`, all unauthenticated callers lacking network attribution share the conservative unknown-network bucket (protecting availability/security over distinguishing anonymous sources). Authenticated requests are unaffected.
 - **Ephemeral default HMAC key:** When neither `log_hmac_key` nor `SECURITY_LOG_HMAC_KEY` is configured, each decorated function generates a fresh ephemeral CSPRNG key, meaning log fingerprints will not correlate across separate decorators or process restarts unless a shared secret key is provided.
-- **Not production-ready:** Missing distributed state, automated HMAC key rotation, async support, and SIEM/OpenTelemetry integration.
+- **Encryption & Integrity Trade-offs:**
+  - `ConfigVault` uses Fernet (AES-128-CBC + HMAC-SHA256), which provides authenticated encryption at rest with a simple, misuse-resistant API; however, key rotation requires upgrading to `MultiFernet`, and file permission hardening (`0o600`) is best-effort on non-POSIX systems such as Windows.
+  - `PayloadSigner` uses symmetric HMAC-SHA256 with `hmac.compare_digest()` and canonical JSON (`sort_keys=True`, `allow_nan=False`). It protects integrity and authenticity between parties sharing the secret, but does **not** provide asymmetric non-repudiation (unlike Ed25519/RSA signatures).
+  - Separate environment variables (`SECURITY_VAULT_KEY`, `SECURITY_SIGNER_KEY`, `SECURITY_LOG_HMAC_KEY`) limit blast radius if one key is compromised.
+- **Not production-ready:** Missing distributed state, automated key rotation (`MultiFernet` / `kid` tagging), asymmetric signing, async support, and SIEM/OpenTelemetry integration.
 
 ## Future Improvements
 
