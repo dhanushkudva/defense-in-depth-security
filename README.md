@@ -32,7 +32,7 @@ Applications commonly suffer from three interrelated authorization weaknesses:
 
 | Pillar | How This Project Demonstrates It | Module |
 | :--- | :--- | :--- |
-| **Confidentiality** | Enforces RBAC strictly from server-verified `VerifiedIdentity`, ignores untrusted request claims, binds functions to `expected_action`, returns uniform `403` payloads, encrypts JSON configuration at rest via Fernet, and pseudonymizes identifiers with keyed HMAC-SHA256 in JSON logs. | `security/decorator.py`, `security/vault.py` |
+| **Confidentiality** | Verifies passwords with `hashlib.scrypt` and opaque CSPRNG session tokens stored only as SHA-256 hashes, enforces RBAC strictly from `VerifiedIdentity`, ignores untrusted request claims, binds functions to `expected_action`, returns uniform `403` payloads, encrypts JSON configuration at rest via Fernet, and pseudonymizes identifiers with keyed HMAC-SHA256 in JSON logs. | `security/auth.py`, `security/decorator.py`, `security/vault.py` |
 | **Integrity** | Uses a `@dataclass(frozen=True)` `SecurityPolicy` with exact-type validation (`type(x) is ...`), strict ASCII identifier regexes, safe numeric bounds (handling `OverflowError`, `NaN`, `Inf`), immutable request snapshots, and canonical JSON HMAC-SHA256 signing/verification using `hmac.compare_digest()`. | `security/policy.py`, `security/signer.py` |
 | **Availability** | Uses a thread-safe, bounded `CircuitBreaker` (with atomic state transitions, epoch guards, `HALF_OPEN` single-probe recovery, and read-only config properties) plus a separate `UnauthenticatedRateLimiter` keyed by trusted network identity (with a fail-safe dedicated bucket when network identity is unavailable). | `security/circuit_breaker.py` |
 
@@ -52,6 +52,27 @@ flowchart LR
     E -- "Mismatch / Unknown / Wrong Role" --> R4["Generic 403 + Record Failure"]
 ```
 
+## Authentication vs. Authorization (`security/auth.py`)
+
+`AuthService` demonstrates why **Authentication (AuthN)** and **Authorization (AuthZ)** must stay strictly separated:
+
+| Dimension | Authentication (`AuthService`) | Authorization (`secure_action`) |
+| :--- | :--- | :--- |
+| **Question** | *"Who are you, and is your session active?"* | *"Are you allowed to perform this action?"* |
+| **Mechanism** | `hashlib.scrypt` (unique 16-byte salt, constant-time verify, dummy hash for unknown users) + opaque `secrets.token_urlsafe(32)` tokens stored only as SHA-256 digests | Bound `expected_action` + default-deny `SecurityPolicy` RBAC + per-client `CircuitBreaker` |
+| **Failure status** | `401` (`unauthenticated` or `inactive_session` on expired/revoked token) | `403` (`forbidden`, uniform generic payload) |
+
+```mermaid
+flowchart LR
+    L["login(user, password)"] --> T["Opaque CSPRNG Token (hash stored)"]
+    T --> V["verify_session(token)"]
+    V -- "Missing / Unknown" --> E1["401 unauthenticated"]
+    V -- "Expired / Revoked" --> E2["401 inactive_session"]
+    V -- "Active VerifiedIdentity" --> S["secure_action (Circuit Breaker + RBAC)"]
+    S -- "Wrong Role / Mismatch" --> E3["403 forbidden"]
+    S -- "Authorized" --> O["200 Protected Operation"]
+```
+
 ## Project Directory Structure
 
 ```text
@@ -63,7 +84,8 @@ defense-in-depth/
 │   ├── circuit_breaker.py   # CircuitBreaker (HALF_OPEN, LRU) & UnauthenticatedRateLimiter
 │   ├── decorator.py         # VerifiedIdentity, secure_action, immutable snapshots, JSON logging
 │   ├── vault.py             # Fernet encryption-at-rest ConfigVault for JSON configs
-│   └── signer.py            # Canonical JSON HMAC-SHA256 PayloadSigner
+│   ├── signer.py            # Canonical JSON HMAC-SHA256 PayloadSigner
+│   └── auth.py              # scrypt password hashing & opaque server-side AuthService
 │
 ├── tests/
 │   ├── __init__.py
@@ -71,10 +93,12 @@ defense-in-depth/
 │   ├── test_circuit_breaker.py  # Atomic transitions, HALF_OPEN, epoch races, LRU, concurrency
 │   ├── test_decorator.py    # Identity isolation, spoofing, freezing, rate limiting, JSON logs
 │   ├── test_vault.py        # Fernet round trips, file persistence, tamper/missing-key recovery
-│   └── test_signer.py       # Canonical signing, tamper/wrong-key checks, recovery, safe logs
+│   ├── test_signer.py       # Canonical signing, tamper/wrong-key checks, recovery, safe logs
+│   └── test_auth.py         # scrypt hashing, token hashing, expiry, logout, 401 vs 403, logs
 │
 ├── examples/
-│   └── demo.py              # Runnable walkthrough of all hardened scenarios
+│   ├── demo.py              # Runnable walkthrough of layered decorator defenses
+│   └── auth_demo.py         # Runnable walkthrough of AuthN (401) vs AuthZ (403)
 │
 ├── .env.example             # Placeholder-only environment variable template
 ├── README.md
@@ -114,13 +138,14 @@ python -c "import secrets; print('SECURITY_SIGNER_KEY=' + secrets.token_urlsafe(
 python -c "import secrets; print('SECURITY_LOG_HMAC_KEY=' + secrets.token_urlsafe(32))"
 ```
 
-## How to Run the Demo
+## How to Run the Demos
 
 ```bash
 python examples/demo.py
+python examples/auth_demo.py
 ```
 
-The demo uses a simulated monotonic clock helper so the 30-second cooldown and `HALF_OPEN` recovery complete immediately.
+Both demos use a simulated monotonic clock helper so cooldown, `HALF_OPEN` recovery, and session expiration complete immediately.
 
 ## How to Execute Tests
 
@@ -128,7 +153,7 @@ The demo uses a simulated monotonic clock helper so the 30-second cooldown and `
 python -m pytest -v
 ```
 
-All **101** automated tests verify exact-type policy validation, `OverflowError`/`NaN`/`Inf` rejection, `client_id` whitespace/control-char rejection, untrusted request-claim isolation, action-spoofing protection, recursive request freezing, `UnauthenticatedRateLimiter` (including fail-safe unknown-network bucketing), atomic `CircuitBreaker` transitions, `HALF_OPEN` single-probe concurrency, epoch race protection, bounded LRU eviction, log throttling, HMAC-SHA256 key validation and fingerprint consistency, structured JSON injection escaping, shared breakers, exception propagation, Fernet encryption-at-rest (`ConfigVault`), and deterministic HMAC-SHA256 payload signing/verification (`PayloadSigner`).
+All **108** automated tests verify exact-type policy validation, `OverflowError`/`NaN`/`Inf` rejection, `client_id` whitespace/control-char rejection, untrusted request-claim isolation, action-spoofing protection, recursive request freezing, `UnauthenticatedRateLimiter` (including fail-safe unknown-network bucketing), atomic `CircuitBreaker` transitions, `HALF_OPEN` single-probe concurrency, epoch race protection, bounded LRU eviction, log throttling, HMAC-SHA256 key validation and fingerprint consistency, structured JSON injection escaping, shared breakers, exception propagation, Fernet encryption-at-rest (`ConfigVault`), deterministic HMAC-SHA256 payload signing/verification (`PayloadSigner`), and `scrypt` password hashing + opaque server-side sessions (`AuthService`, 401 vs. 403).
 
 ## Example Input and Output
 
@@ -183,6 +208,24 @@ vault.save_encrypted("config.enc", config)
 
 loaded = vault.load_encrypted("config.enc")
 assert signer.verify(loaded, signature) is True
+```
+
+### Authentication & Opaque Sessions (`AuthService`)
+
+```python
+import secrets
+from security import AuthService, SecurityPolicy, secure_action
+
+log_key = secrets.token_bytes(32)
+auth = AuthService(session_ttl_seconds=300.0, log_hmac_key=log_key)
+auth.register_user("alice", secrets.token_urlsafe(18), role="admin")
+
+# Issue opaque CSPRNG token after scrypt verification; store only its SHA-256 digest.
+token = auth.login("alice", "<password>", network_id="198.51.100.1")
+identity = auth.verify_session(token, network_id="198.51.100.1")
+
+# Pass server-verified identity into @secure_action (AuthZ is checked separately).
+# Call auth.logout(token) or auth.revoke_user_sessions("alice") to revoke.
 ```
 
 ### Actual Demo Output
@@ -260,7 +303,12 @@ INFO | security.decorator | {"event":"authorization_success","operation":"main.<
   - `ConfigVault` uses Fernet (AES-128-CBC + HMAC-SHA256), which provides authenticated encryption at rest with a simple, misuse-resistant API; however, key rotation requires upgrading to `MultiFernet`, and file permission hardening (`0o600`) is best-effort on non-POSIX systems such as Windows.
   - `PayloadSigner` uses symmetric HMAC-SHA256 with `hmac.compare_digest()` and canonical JSON (`sort_keys=True`, `allow_nan=False`). It protects integrity and authenticity between parties sharing the secret, but does **not** provide asymmetric non-repudiation (unlike Ed25519/RSA signatures).
   - Separate environment variables (`SECURITY_VAULT_KEY`, `SECURITY_SIGNER_KEY`, `SECURITY_LOG_HMAC_KEY`) limit blast radius if one key is compromised.
-- **Not production-ready:** Missing distributed state, automated key rotation (`MultiFernet` / `kid` tagging), asymmetric signing, async support, and SIEM/OpenTelemetry integration.
+- **Authentication / Session Trade-offs (`security/auth.py`):**
+  - User records and opaque sessions live in process memory (`OrderedDict` bounded by `max_sessions`) and are not shared across workers/restarts.
+  - `login()` runs a dummy `scrypt` check for unknown users to reduce timing differences, but does **not** yet enforce its own per-account/IP brute-force lockout, MFA, or password-complexity rules beyond length bounds (`1–1024`).
+  - Keeping revoked session hashes until eviction lets `verify_session()` distinguish `inactive_session` from `unknown_session_token` for educational clarity, while returning the same `401` class.
+  - `scrypt` parameters (`n=2**14, r=8, p=1`, ~16 MiB) are balanced for educational demos and fast tests; tune upward per OWASP recommendations for production workloads.
+- **Not production-ready:** Missing distributed state, automated key rotation (`MultiFernet` / `kid` tagging), asymmetric signing, MFA/login throttling, async support, and SIEM/OpenTelemetry integration.
 
 ## Future Improvements
 

@@ -1,5 +1,13 @@
 """Defense-in-Depth Security Decorator package."""
 
+from .auth import (
+    AuthError,
+    AuthService,
+    DuplicateUserError,
+    PasswordPolicyError,
+    hash_password,
+    verify_password,
+)
 from .circuit_breaker import (
     CircuitBreaker,
     CircuitCheckResult,
@@ -27,11 +35,15 @@ from .vault import (
 )
 
 __all__ = [
+    "AuthError",
+    "AuthService",
     "CircuitBreaker",
     "CircuitCheckResult",
     "CircuitState",
     "ConfigVault",
+    "DuplicateUserError",
     "FailureRecordResult",
+    "PasswordPolicyError",
     "PayloadSigner",
     "RateLimitResult",
     "SIGNER_KEY_ENV_VAR",
@@ -46,5 +58,7 @@ __all__ = [
     "VaultKeyError",
     "VaultSerializationError",
     "VerifiedIdentity",
+    "hash_password",
     "secure_action",
+    "verify_password",
 ]
