@@ -1,0 +1,226 @@
+# Defense-in-Depth Security Decorator
+
+A modular Python security library demonstrating layered access control and the three pillars of the **CIA Triad**—**Confidentiality**, **Integrity**, and **Availability**—through a hardened `secure_action` decorator.
+
+> **Disclaimer:** This project is an educational reference implementation demonstrating core security engineering patterns. It is **not** production-ready and does not replace hardened identity providers, distributed rate limiters, or API gateways.
+
+---
+
+## Project Overview
+
+Single-layer authorization checks fail when policies are mutated, callers spoof identities or action names, repeated failed probes exhaust resources, or logs leak sensitive data. **Defense-in-Depth Security Decorator** wraps synchronous operations in an ordered, fail-closed pipeline:
+
+1. Request validation and recursive immutable snapshotting (`MappingProxyType` / `tuple` / `frozenset`)
+2. Trusted server-side `VerifiedIdentity` check (untrusted auth/role/client keys inside `request` are ignored)
+3. Separate per-network rate limiting for unauthenticated / inactive-session failures (`UnauthenticatedRateLimiter`)
+4. Atomic per-client circuit breaker with bounded LRU storage and `HALF_OPEN` single-probe recovery (`CircuitBreaker`)
+5. Explicit `expected_action` binding to prevent action-spoofing / confused-deputy attacks
+6. Default-deny policy check and RBAC role enforcement returning uniform generic `403` responses
+7. Structured JSON audit logging (`ensure_ascii=True`) with keyed **HMAC-SHA256** client/network fingerprints (`log_hmac_key` / `SECURITY_LOG_HMAC_KEY` / ephemeral CSPRNG fallback) and throttled open-circuit logging
+
+Zero external runtime dependencies are required; only Python's standard library is used for `security/`, and `pytest` is used for automated testing.
+
+## Problem Statement
+
+Applications commonly suffer from three interrelated authorization weaknesses:
+
+1. **Weak or spoofable access checks** allow unauthenticated, expired-session, mismatched-action, or low-privilege callers to reach sensitive operations.
+2. **Mutable configuration or request objects** allow policies or payloads to be altered between validation and execution (TOCTOU).
+3. **Unbounded failed attempts** expose systems to role/action enumeration, memory exhaustion, and log flooding.
+
+## CIA Triad Explanation
+
+| Pillar | How This Project Demonstrates It | Module |
+| :--- | :--- | :--- |
+| **Confidentiality** | Enforces RBAC strictly from server-verified `VerifiedIdentity`, ignores untrusted request claims, binds functions to `expected_action`, returns uniform `403` payloads, and pseudonymizes identifiers with keyed HMAC-SHA256 in JSON logs. | `security/decorator.py` |
+| **Integrity** | Uses a `@dataclass(frozen=True)` `SecurityPolicy` with exact-type validation (`type(x) is ...`), strict ASCII identifier regexes, safe numeric bounds (handling `OverflowError`, `NaN`, `Inf`), and immutable request snapshots. | `security/policy.py` |
+| **Availability** | Uses a thread-safe, bounded `CircuitBreaker` (with atomic state transitions, epoch guards, `HALF_OPEN` single-probe recovery, and read-only config properties) plus a separate `UnauthenticatedRateLimiter` keyed by trusted network identity (with a fail-safe dedicated bucket when network identity is unavailable). | `security/circuit_breaker.py` |
+
+## Defense-in-Depth Architecture
+
+```mermaid
+flowchart LR
+    A["Request (frozen snapshot)"] --> B["Authentication (VerifiedIdentity)"]
+    B --> C["Session Validation"]
+    C --> D["Circuit Breaker (atomic + HALF_OPEN)"]
+    D --> E["Authorization (bound action + RBAC)"]
+    E --> F["Protected Operation"]
+
+    B -- "Missing / False" --> R1["401 + Network Rate Limit"]
+    C -- "Inactive / False" --> R2["401 + Network Rate Limit"]
+    D -- "OPEN / Probe In Flight" --> R3["429 Fail-Fast (Retry-After int)"]
+    E -- "Mismatch / Unknown / Wrong Role" --> R4["Generic 403 + Record Failure"]
+```
+
+## Project Directory Structure
+
+```text
+defense-in-depth/
+│
+├── security/
+│   ├── __init__.py          # Public exports
+│   ├── policy.py            # Frozen SecurityPolicy and shared exact-type validators
+│   ├── circuit_breaker.py   # CircuitBreaker (HALF_OPEN, LRU) & UnauthenticatedRateLimiter
+│   └── decorator.py         # VerifiedIdentity, secure_action, immutable snapshots, JSON logging
+│
+├── tests/
+│   ├── __init__.py
+│   ├── test_policy.py       # Policy validation, exact types, bounds, OverflowError, immutability
+│   ├── test_circuit_breaker.py  # Atomic transitions, HALF_OPEN, epoch races, LRU, concurrency
+│   └── test_decorator.py    # Identity isolation, spoofing, freezing, rate limiting, JSON logs
+│
+├── examples/
+│   └── demo.py              # Runnable walkthrough of all hardened scenarios
+│
+├── README.md
+├── requirements.txt
+└── .gitignore
+```
+
+## Installation Instructions
+
+Requires **Python 3.10+** (tested with Python 3.14.7).
+
+```bash
+cd defense-in-depth
+python -m venv .venv
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
+# Linux / macOS:
+# source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+## How to Run the Demo
+
+```bash
+python examples/demo.py
+```
+
+The demo uses a simulated monotonic clock helper so the 30-second cooldown and `HALF_OPEN` recovery complete immediately.
+
+## How to Execute Tests
+
+```bash
+python -m pytest -v
+```
+
+All **91** automated tests verify exact-type policy validation, `OverflowError`/`NaN`/`Inf` rejection, `client_id` whitespace/control-char rejection, untrusted request-claim isolation, action-spoofing protection, recursive request freezing, `UnauthenticatedRateLimiter` (including fail-safe unknown-network bucketing), atomic `CircuitBreaker` transitions, `HALF_OPEN` single-probe concurrency, epoch race protection, bounded LRU eviction, log throttling, HMAC-SHA256 key validation and fingerprint consistency, structured JSON injection escaping, shared breakers, and exception propagation.
+
+## Example Input and Output
+
+### Example Usage
+
+```python
+import secrets
+from security import SecurityPolicy, VerifiedIdentity, secure_action
+
+policy = SecurityPolicy(
+    required_roles=frozenset({"admin"}),
+    protected_actions=frozenset({"delete_user", "export_audit_log"}),
+    failure_threshold=3,
+    cooldown_seconds=30.0,
+)
+
+# Inject a 32+ byte secret from your secrets manager or SECURITY_LOG_HMAC_KEY.
+log_hmac_key = secrets.token_bytes(32)
+
+@secure_action(policy, expected_action="delete_user", log_hmac_key=log_hmac_key)
+def delete_user(request, target_user: str):
+    return {
+        "allowed": True,
+        "status_code": 200,
+        "message": f"User '{target_user}' deleted (immutable request={type(request).__name__}).",
+    }
+
+verified_admin = VerifiedIdentity(
+    authenticated=True,
+    session_active=True,
+    client_id="client-admin",
+    role="admin",
+    network_id="198.51.100.1",
+)
+
+result = delete_user({"action": "delete_user"}, identity=verified_admin, target_user="user-42")
+```
+
+### Actual Demo Output
+
+```text
+INFO | security.decorator | {"event":"authorization_success","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"authorized","client_ref":"hmac-sha256:2df8b7dcfeea2acf","role":"admin"}
+WARNING | security.decorator | {"event":"authorization_failure","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"insufficient_role","client_ref":"hmac-sha256:dde573936b81c3f3","failures":1}
+WARNING | security.decorator | {"event":"authorization_failure","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"insufficient_role","client_ref":"hmac-sha256:dde573936b81c3f3","failures":2}
+WARNING | security.decorator | {"event":"authorization_failure","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"insufficient_role_circuit_opened","client_ref":"hmac-sha256:dde573936b81c3f3","failures":3}
+WARNING | security.decorator | {"event":"authorization_failure","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"circuit_open","client_ref":"hmac-sha256:dde573936b81c3f3","retry_after":30,"suppressed_attempts":1}
+INFO | security.decorator | {"event":"authorization_success","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"authorized","client_ref":"hmac-sha256:2df8b7dcfeea2acf","role":"admin"}
+WARNING | security.decorator | {"event":"authorization_failure","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"unauthenticated","network_ref":"hmac-sha256:442ec5dc2e347f9a"}
+WARNING | security.decorator | {"event":"authorization_failure","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"unauthenticated","network_ref":"hmac-sha256:442ec5dc2e347f9a"}
+WARNING | security.decorator | {"event":"authorization_failure","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"unauthenticated_rate_limited","network_ref":"hmac-sha256:442ec5dc2e347f9a","retry_after":30,"suppressed_attempts":1}
+WARNING | security.decorator | {"event":"authorization_failure","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"unauthenticated","network_scope":"unavailable"}
+WARNING | security.decorator | {"event":"authorization_failure","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"unauthenticated","network_scope":"unavailable"}
+WARNING | security.decorator | {"event":"authorization_failure","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"unauthenticated_rate_limited_unknown_network","network_scope":"unavailable","retry_after":30,"suppressed_attempts":1}
+INFO | security.decorator | {"event":"authorization_success","operation":"main.<locals>.delete_user","expected_action":"delete_user","reason":"half_open_probe_authorized","client_ref":"hmac-sha256:dde573936b81c3f3","role":"admin"}
+=== Hardened Defense-in-Depth Security Decorator Demo ===
+
+[1] Valid admin request:
+   -> {'allowed': True, 'status_code': 200, 'message': "User 'user-42' deleted (immutable request=mappingproxy)."}
+
+[2] Spoofed admin claims inside request payload are ignored:
+   -> {'allowed': False, 'status_code': 403, 'error': 'forbidden', 'message': 'Access denied.'}
+
+[3] Repeated failed authorization attempts:
+   Attempt 2 -> {'allowed': False, 'status_code': 403, 'error': 'forbidden', 'message': 'Access denied.'}
+   Attempt 3 -> {'allowed': False, 'status_code': 403, 'error': 'forbidden', 'message': 'Access denied.'}
+
+[4] Request blocked while circuit is OPEN:
+   -> {'allowed': False, 'status_code': 429, 'error': 'circuit_open', 'message': 'Too many failed authorization attempts. Try again after cooldown.', 'retry_after': 30}
+
+[5] Unrelated admin client remains unaffected:
+   -> {'allowed': True, 'status_code': 200, 'message': "User 'user-99' deleted (immutable request=mappingproxy)."}
+
+[6] Unauthenticated requests throttled separately by network_id:
+   Unauth attempt 1 -> {'allowed': False, 'status_code': 401, 'error': 'unauthenticated', 'message': 'Authentication required.'}
+   Unauth attempt 2 -> {'allowed': False, 'status_code': 401, 'error': 'unauthenticated', 'message': 'Authentication required.'}
+   Unauth attempt 3 -> {'allowed': False, 'status_code': 429, 'error': 'too_many_requests', 'message': 'Too many unauthenticated attempts. Try again later.', 'retry_after': 30}
+
+[7] Missing network_id fails safely (caller request fields ignored):
+   Unknown-network attempt 1 -> {'allowed': False, 'status_code': 401, 'error': 'unauthenticated', 'message': 'Authentication required.'}
+   Unknown-network attempt 2 -> {'allowed': False, 'status_code': 401, 'error': 'unauthenticated', 'message': 'Authentication required.'}
+   Unknown-network attempt 3 -> {'allowed': False, 'status_code': 429, 'error': 'too_many_requests', 'message': 'Too many unauthenticated attempts. Try again later.', 'retry_after': 30}
+
+[8] Advancing simulated monotonic clock by 30 seconds...
+   HALF_OPEN probe -> {'allowed': True, 'status_code': 200, 'message': "User 'user-42' deleted (immutable request=mappingproxy)."}
+
+=== Demo Complete ===
+```
+
+## Security Design Decisions
+
+- **Verified Identity Separation:** `VerifiedIdentity` is strictly separated from untrusted `request` mappings so spoofed payload fields (`authenticated`, `role`, `client_id`) can never escalate privileges.
+- **Immutable Request Snapshots:** Requests are recursively converted into `MappingProxyType`, `tuple`, and `frozenset` snapshots before authorization checks run, preventing TOCTOU mutations between check and use.
+- **Bound Action & Uniform `403`:** Every decorated function is bound to an explicit `expected_action`. Action mismatches, unconfigured actions, and wrong roles all return the identical external `403` response to prevent action enumeration, while internal JSON logs keep the exact failure reason.
+- **Atomic `HALF_OPEN` Circuit Breaker:** `acquire_permission()`, `record_failure_atomic()`, and `record_success_atomic()` execute under a single `threading.Lock()` using an `epoch` guard so concurrent delayed successes cannot wipe a newly opened circuit and only one probe runs during `HALF_OPEN`.
+- **Bounded Memory & Log Throttling:** Both `CircuitBreaker` and `UnauthenticatedRateLimiter` use `OrderedDict` with expired-entry pruning and `max_clients` LRU eviction (preferring non-OPEN entries before OPEN entries), plus throttled open-circuit logging.
+- **Structured JSON Audit Logs with HMAC-SHA256:** Logs use `json.dumps(..., ensure_ascii=True)` and keyed HMAC-SHA256 fingerprints (`hmac-sha256:<16 hex>`, via explicit `log_hmac_key` exact `bytes`—rejecting `str` and `bytearray`—the `SECURITY_LOG_HMAC_KEY` environment variable encoded as UTF-8 and requiring at least 32 UTF-8 bytes, or an ephemeral per-decorator `secrets.token_bytes(32)` key—never hardcoded) so newlines, pipes, Unicode line separators, BiDi overrides, PII, and secrets cannot leak or be brute-forced offline without the secret key.
+- **Fail-Safe Unknown-Network Throttling:** When trusted `VerifiedIdentity.network_id` is unavailable, unauthenticated failures never trust caller-supplied payload fields and instead route to a dedicated `unknown_network` bucket inside `UnauthenticatedRateLimiter` that cannot collide with valid IDs or evict known network entries.
+- **RFC 9110 `retry_after` Consistency:** `429` responses round remaining seconds up to an integer with a minimum of `1` (`max(1, math.ceil(seconds))`), computed from the same atomic lock acquisition as the rejection.
+- **Strict Exact-Type Validation:** Shared validators enforce `type(x) is ...`, ASCII identifier allowlists, sensible upper bounds, and explicit `OverflowError`/`NaN`/`Inf` handling.
+
+## Known Limitations
+
+- **Synchronous functions only:** `secure_action` explicitly rejects `async def` coroutine functions with `TypeError`. Async frameworks require a dedicated `async_secure_action` implementation.
+- **Single-process in-memory state:** `CircuitBreaker` and `UnauthenticatedRateLimiter` store state in process memory and are not synchronized across multiple workers, containers, or hosts.
+- **Python `frozen=True` dataclass limitation:** `SecurityPolicy` and `VerifiedIdentity` block normal attribute mutation/deletion, but Python cannot prevent deliberate low-level reflection such as `object.__setattr__()`.
+- **External identity provider required:** `VerifiedIdentity` assumes a trusted upstream middleware (JWT verifier, mTLS, or session store) constructs it accurately; this library does not validate cryptographic credentials itself.
+- **Per-policy role set:** One `SecurityPolicy` maps one `required_roles` set to `protected_actions` rather than a per-action role matrix.
+- **Shared unknown-network contention:** If upstream middleware fails to supply a trusted `network_id`, all unauthenticated callers lacking network attribution share the conservative unknown-network bucket (protecting availability/security over distinguishing anonymous sources). Authenticated requests are unaffected.
+- **Ephemeral default HMAC key:** When neither `log_hmac_key` nor `SECURITY_LOG_HMAC_KEY` is configured, each decorated function generates a fresh ephemeral CSPRNG key, meaning log fingerprints will not correlate across separate decorators or process restarts unless a shared secret key is provided.
+- **Not production-ready:** Missing distributed state, automated HMAC key rotation, async support, and SIEM/OpenTelemetry integration.
+
+## Future Improvements
+
+- Add `async_secure_action` for ASGI frameworks (`FastAPI`, `Starlette`).
+- Support Redis or another shared atomic store for multi-instance deployments.
+- Add automated HMAC key rotation (with key ID `kid` tagging in audit log records).
+- Add immutable per-action role mappings using `MappingProxyType[str, frozenset[str]]`.
+- Add sliding-window or token-bucket rate limiting and automatic probe release hooks for distributed systems.
