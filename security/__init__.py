@@ -1,5 +1,17 @@
 """Defense-in-Depth Security Decorator package."""
 
+from .audit import (
+    AuditConfigurationError,
+    AuditError,
+    AuditIntegrityError,
+    AuditVerificationResult,
+    DEFAULT_ALERT_THRESHOLD,
+    DEFAULT_ALERT_WINDOW_SECONDS,
+    SecurityAlert,
+    SecurityAuditLogger,
+    redact_sensitive_data,
+    verify_audit_log,
+)
 from .auth import (
     AuthError,
     AuthService,
@@ -44,12 +56,18 @@ from .vault import (
 )
 
 __all__ = [
+    "AuditConfigurationError",
+    "AuditError",
+    "AuditIntegrityError",
+    "AuditVerificationResult",
     "AuthError",
     "AuthService",
     "CircuitBreaker",
     "CircuitCheckResult",
     "CircuitState",
     "ConfigVault",
+    "DEFAULT_ALERT_THRESHOLD",
+    "DEFAULT_ALERT_WINDOW_SECONDS",
     "DEFAULT_REQUIRED_ENV_VARS",
     "DuplicateUserError",
     "FailureRecordResult",
@@ -59,6 +77,8 @@ __all__ = [
     "PayloadSigner",
     "RateLimitResult",
     "SIGNER_KEY_ENV_VAR",
+    "SecurityAlert",
+    "SecurityAuditLogger",
     "SecurityPolicy",
     "SignerError",
     "SignerKeyError",
@@ -73,8 +93,10 @@ __all__ = [
     "VerifiedIdentity",
     "assert_host_ready",
     "hash_password",
+    "redact_sensitive_data",
     "secure_action",
     "secure_layered_action",
     "validate_host_environment",
+    "verify_audit_log",
     "verify_password",
 ]

@@ -21,7 +21,10 @@ import math
 import os
 import secrets
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .audit import SecurityAuditLogger
 
 from .circuit_breaker import (
     CircuitBreaker,
@@ -222,6 +225,7 @@ def secure_action(
     unauth_rate_limiter: UnauthenticatedRateLimiter | None = None,
     log_hmac_key: bytes | None = None,
     required_capability: str | None = None,
+    audit_logger: SecurityAuditLogger | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorate a synchronous function with layered Defense-in-Depth controls.
 
@@ -241,6 +245,12 @@ def secure_action(
         required_capability: Optional explicit capability/scope that must be
             present on ``VerifiedIdentity.capabilities`` (least privilege).
             Never read from untrusted request payloads.
+        audit_logger: Optional ``SecurityAuditLogger`` instance to record
+            tamper-evident security audit events separately from app logs.
+            To correlate pseudonymous ``client_ref``/``network_ref`` values
+            between ``security.decorator`` logs and ``SecurityAuditLogger``
+            records, configure the same ``SECURITY_LOG_HMAC_KEY`` (or pass the
+            same explicit key bytes to both).
 
     Raises:
         TypeError: If arguments have invalid types or a coroutine function is
@@ -248,6 +258,12 @@ def secure_action(
         ValueError: If ``expected_action``, ``required_capability``, or
             ``log_hmac_key`` is invalid, or a supplied ``circuit_breaker``
             conflicts with ``policy``.
+        AuditError: May propagate from the wrapped function call when an
+            opt-in ``audit_logger`` fails to persist an audit or alert record.
+        AuditIntegrityError: May propagate from the wrapped function call if
+            the opt-in ``audit_logger`` is halted after a prior write failure.
+            Application callers should catch these exceptions explicitly to
+            avoid leaking internal errors or returning unintended 500 responses.
     """
     if not isinstance(policy, SecurityPolicy):
         raise TypeError(
@@ -293,6 +309,15 @@ def secure_action(
             f"or None, got {type(unauth_rate_limiter).__name__}."
         )
 
+    if audit_logger is not None:
+        from .audit import SecurityAuditLogger as _SecurityAuditLogger
+
+        if not isinstance(audit_logger, _SecurityAuditLogger):
+            raise TypeError(
+                "audit_logger must be a SecurityAuditLogger instance or None, "
+                f"got {type(audit_logger).__name__}."
+            )
+
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         if not callable(func):
             raise TypeError(
@@ -304,6 +329,25 @@ def secure_action(
             )
 
         operation_name = getattr(func, "__qualname__", type(func).__name__)
+
+        def _emit_audit(
+            *,
+            event_type: str,
+            severity: str,
+            outcome: str,
+            source_id: str | None,
+            user_id: str | None,
+            details: Mapping[str, Any],
+        ) -> None:
+            if audit_logger is not None:
+                audit_logger.record_event(
+                    event_type=event_type,
+                    severity=severity,
+                    outcome=outcome,
+                    source_id=source_id,
+                    user_id=user_id,
+                    details=details,
+                )
 
         def _handle_unauth_failure(
             *,
@@ -333,6 +377,24 @@ def secure_action(
                         retry_after=retry_after,
                         suppressed_attempts=limit_result.suppressed_count,
                     )
+                    _emit_audit(
+                        event_type="rate_limit_blocked",
+                        severity="WARNING",
+                        outcome="failure",
+                        source_id=network_id,
+                        user_id=identity.client_id if identity is not None else None,
+                        details={
+                            "operation": operation_name,
+                            "expected_action": bound_action,
+                            "reason": (
+                                "unauthenticated_rate_limited_unknown_network"
+                                if network_unavailable
+                                else "unauthenticated_rate_limited"
+                            ),
+                            "retry_after": retry_after,
+                            "suppressed_attempts": limit_result.suppressed_count,
+                        },
+                    )
                 return _build_denial(
                     status_code=429,
                     error="too_many_requests",
@@ -350,6 +412,18 @@ def secure_action(
                 network_id=network_id,
                 network_unavailable=network_unavailable,
                 reason=reason,
+            )
+            _emit_audit(
+                event_type="auth_session_failure",
+                severity="WARNING",
+                outcome="failure",
+                source_id=network_id,
+                user_id=identity.client_id if identity is not None else None,
+                details={
+                    "operation": operation_name,
+                    "expected_action": bound_action,
+                    "reason": reason,
+                },
             )
             return _build_denial(
                 status_code=401,
@@ -374,6 +448,18 @@ def secure_action(
                     expected_action=bound_action,
                     reason="invalid_request_type",
                 )
+                _emit_audit(
+                    event_type="request_validation_failure",
+                    severity="WARNING",
+                    outcome="failure",
+                    source_id=identity.network_id if isinstance(identity, VerifiedIdentity) else None,
+                    user_id=identity.client_id if isinstance(identity, VerifiedIdentity) else None,
+                    details={
+                        "operation": operation_name,
+                        "expected_action": bound_action,
+                        "reason": "invalid_request_type",
+                    },
+                )
                 return _build_denial(
                     status_code=400,
                     error="invalid_request",
@@ -390,6 +476,18 @@ def secure_action(
                     operation=operation_name,
                     expected_action=bound_action,
                     reason="invalid_request_payload",
+                )
+                _emit_audit(
+                    event_type="request_validation_failure",
+                    severity="WARNING",
+                    outcome="failure",
+                    source_id=identity.network_id if isinstance(identity, VerifiedIdentity) else None,
+                    user_id=identity.client_id if isinstance(identity, VerifiedIdentity) else None,
+                    details={
+                        "operation": operation_name,
+                        "expected_action": bound_action,
+                        "reason": "invalid_request_payload",
+                    },
                 )
                 return _build_denial(
                     status_code=400,
@@ -442,6 +540,24 @@ def secure_action(
                         retry_after=retry_after,
                         suppressed_attempts=check_result.suppressed_count,
                     )
+                    _emit_audit(
+                        event_type="rate_limit_blocked",
+                        severity="WARNING",
+                        outcome="failure",
+                        source_id=identity.network_id,
+                        user_id=client_id,
+                        details={
+                            "operation": operation_name,
+                            "expected_action": bound_action,
+                            "reason": (
+                                "circuit_probe_in_progress"
+                                if check_result.state.value == "half_open"
+                                else "circuit_open"
+                            ),
+                            "retry_after": retry_after,
+                            "suppressed_attempts": check_result.suppressed_count,
+                        },
+                    )
                 return _build_denial(
                     status_code=429,
                     error="circuit_open",
@@ -474,6 +590,19 @@ def secure_action(
                         ),
                         failures=fail_result.failures,
                     )
+                    _emit_audit(
+                        event_type="authz_denied",
+                        severity="WARNING",
+                        outcome="failure",
+                        source_id=identity.network_id,
+                        user_id=client_id,
+                        details={
+                            "operation": operation_name,
+                            "expected_action": bound_action,
+                            "reason": "action_mismatch",
+                            "failures": fail_result.failures,
+                        },
+                    )
                     return _build_forbidden()
 
             # 6. Check whether bound action is configured in policy (deny by default).
@@ -496,6 +625,19 @@ def secure_action(
                     ),
                     failures=fail_result.failures,
                 )
+                _emit_audit(
+                    event_type="authz_denied",
+                    severity="WARNING",
+                    outcome="failure",
+                    source_id=identity.network_id,
+                    user_id=client_id,
+                    details={
+                        "operation": operation_name,
+                        "expected_action": bound_action,
+                        "reason": "unknown_or_unconfigured_action",
+                        "failures": fail_result.failures,
+                    },
+                )
                 return _build_forbidden()
 
             # 7. Enforce required role (RBAC) strictly from verified identity.
@@ -517,6 +659,19 @@ def secure_action(
                         else "insufficient_role"
                     ),
                     failures=fail_result.failures,
+                )
+                _emit_audit(
+                    event_type="authz_denied",
+                    severity="WARNING",
+                    outcome="failure",
+                    source_id=identity.network_id,
+                    user_id=client_id,
+                    details={
+                        "operation": operation_name,
+                        "expected_action": bound_action,
+                        "reason": "insufficient_role",
+                        "failures": fail_result.failures,
+                    },
                 )
                 return _build_forbidden()
 
@@ -541,6 +696,20 @@ def secure_action(
                     ),
                     failures=fail_result.failures,
                 )
+                _emit_audit(
+                    event_type="authz_denied",
+                    severity="WARNING",
+                    outcome="failure",
+                    source_id=identity.network_id,
+                    user_id=client_id,
+                    details={
+                        "operation": operation_name,
+                        "expected_action": bound_action,
+                        "role": identity.role,
+                        "reason": "insufficient_capability",
+                        "failures": fail_result.failures,
+                    },
+                )
                 return _build_forbidden()
 
             # 9. Reset failure tracking atomically (guarded against epoch/OPEN races).
@@ -557,6 +726,19 @@ def secure_action(
                 client_id=client_id,
                 role=identity.role,
                 reason="half_open_probe_authorized" if check_result.is_probe else "authorized",
+            )
+            _emit_audit(
+                event_type="authz_success",
+                severity="INFO",
+                outcome="success",
+                source_id=identity.network_id,
+                user_id=client_id,
+                details={
+                    "operation": operation_name,
+                    "expected_action": bound_action,
+                    "role": identity.role,
+                    "reason": "half_open_probe_authorized" if check_result.is_probe else "authorized",
+                },
             )
             return func(frozen_request, *args, **kwargs)
 

@@ -13,7 +13,7 @@
 | **Encrypted JSON configuration** | Confidentiality, Integrity | `ConfigVault` (Fernet: AES-128-CBC + HMAC-SHA256) |
 | **Signed JSON payloads** | Integrity, Authenticity | `PayloadSigner` (canonical JSON + HMAC-SHA256 + `hmac.compare_digest()`) |
 | **Cryptographic keys** (`SECURITY_VAULT_KEY`, `SECURITY_SIGNER_KEY`, `SECURITY_LOG_HMAC_KEY`) | Confidentiality, Integrity | Separate environment variables, boot-time validation, redacted `__repr__`, never logged |
-| **Audit logs** | Integrity, Privacy | Structured JSON (`ensure_ascii=True`), HMAC-SHA256 identifier fingerprints, log throttling |
+| **Audit logs** | Integrity, Privacy | Direct UTF-8 stream/file-handle writes isolated from app logs (logical `security.audit` channel, `propagate=False`), HMAC-SHA256 hash chain over canonical JSON, recursive secret redaction, fail-closed integrity verification, and log throttling |
 | **Process CPU & memory** | Availability | Bounded `OrderedDict` LRU caches (`CircuitBreaker`, `UnauthenticatedRateLimiter`, `SourceRateLimiter`, `AuthService`), `scrypt` length bounds, snapshot depth limits |
 
 ---
@@ -87,6 +87,17 @@ flowchart LR
 
 ---
 
+### Audit Trail Threats (`security/audit.py`)
+- **Log tampering, insertion, deletion, or reordering:** An attacker modifying or removing entries in a local file to hide intrusion activity.
+  - *Mitigation:* Every record includes a contiguous `sequence` number, `prev_hash` link, and keyed HMAC-SHA256 `entry_mac` over canonical JSON (`canonical_json_bytes`). `SecurityAuditLogger` verifies existing persistent files on startup and fails closed (`AuditIntegrityError`) rather than appending to a corrupted chain.
+- **Tail truncation (prefix deletion):** Dropping the newest *N* lines from the end of a local file still yields a cryptographically valid prefix.
+  - *Mitigation / Limitation:* **Not detectable from the local file alone.** External periodic checkpointing of `(sequence, entry_mac)` to WORM object storage or a remote SIEM is required to detect tail truncation.
+- **Tamper-evident vs. immutable (WORM) storage:** Local append-only JSONL files provide **tamper evidence**, not true **immutability**. A host-level attacker with write access can delete or overwrite the file; if they also obtain `SECURITY_LOG_HMAC_KEY`, they can forge a brand-new valid chain.
+- **Secret or PII leakage into audit records:** Callers accidentally passing passwords, tokens, JWT/OTP/TOTP/MFA/recovery codes, session IDs, CSRF/XSRF tokens, passphrases, card numbers, PINs, `scrypt$` hashes, Bearer strings, Fernet tokens, or keys inside `details`.
+  - *Mitigation / Limitation:* `redact_sensitive_data()` recursively scrubs sensitive key names and secret value patterns before serialization and MAC calculation; `source_ref` and `user_ref` store HMAC-SHA256 fingerprints only. **Callers must never rely exclusively on automatic redaction to protect raw secrets** (arbitrary secrets under innocent key names cannot all be detected heuristically).
+- **Undetected brute-force / authorization-probing bursts:** Slow-burn or burst authentication/authorization failures across endpoints.
+  - *Mitigation:* Sliding-window detector alerts with a chained `CRITICAL` `security_alert` on the **11th** auth/authz failure from a single source within 60 seconds (with alert deduplication and a fail-safe bucket for missing `source_id`).
+
 ## 4. Weak Link in the Previous Educational Architecture
 
 Before adding `security/layers/`, the architecture had two notable weak links:
@@ -110,4 +121,6 @@ Before adding `security/layers/`, the architecture had two notable weak links:
 - **No `AuthService.login()` credential throttling built in:** Callers must wrap login endpoints with `SourceRateLimiter` (or an equivalent edge limiter) to prevent online password guessing.
 - **No key rotation (`MultiFernet` / `kid`), no MFA, synchronous functions only, and no asymmetric non-repudiation for `PayloadSigner`.**
 - **Python `frozen=True` reflection caveat:** `object.__setattr__()` can still mutate frozen dataclasses in Python.
+- **Audit log key + file compromise:** Possessing both the local `.jsonl` file and `SECURITY_LOG_HMAC_KEY` allows forging a consistent chain; store keys separately and ship checkpoints/logs off-host to WORM storage or a SIEM.
+- **Crash/write-error durability (`fsync`) & startup TOCTOU:** Direct stream writes halt the logger without advancing sequence/chain state (and `last_alert_at` is stamped only after alert persistence). When audit persistence fails inside `secure_action()`, `AuditError` or `AuditIntegrityError` propagates fail-closed; application callers must handle these exceptions. `fsync_on_write=True` requests OS-level persistence (and POSIX parent-directory sync on creation), but carries latency costs, depends on OS/hardware write-cache behavior, and cannot prevent partial-line writes during sudden power loss. A brief TOCTOU window remains between single-pass startup verification and append-handle open, and multi-process writes to the same file are not synchronized.
 - **Not production-ready.**

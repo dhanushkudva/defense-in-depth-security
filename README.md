@@ -33,7 +33,7 @@ Applications commonly suffer from three interrelated authorization weaknesses:
 | Pillar | How This Project Demonstrates It | Module |
 | :--- | :--- | :--- |
 | **Confidentiality** | Verifies passwords with `hashlib.scrypt` and opaque CSPRNG session tokens stored only as SHA-256 hashes, enforces RBAC strictly from `VerifiedIdentity`, ignores untrusted request claims, binds functions to `expected_action`, returns uniform `403` payloads, encrypts JSON configuration at rest via Fernet, and pseudonymizes identifiers with keyed HMAC-SHA256 in JSON logs. | `security/auth.py`, `security/decorator.py`, `security/vault.py` |
-| **Integrity** | Uses a `@dataclass(frozen=True)` `SecurityPolicy` with exact-type validation (`type(x) is ...`), strict ASCII identifier regexes, safe numeric bounds (handling `OverflowError`, `NaN`, `Inf`), immutable request snapshots, and canonical JSON HMAC-SHA256 signing/verification using `hmac.compare_digest()`. | `security/policy.py`, `security/signer.py` |
+| **Integrity** | Uses a `@dataclass(frozen=True)` `SecurityPolicy` with exact-type validation (`type(x) is ...`), strict ASCII identifier regexes, safe numeric bounds (handling `OverflowError`, `NaN`, `Inf`), immutable request snapshots, canonical JSON HMAC-SHA256 signing/verification (`hmac.compare_digest()`), and an HMAC-SHA256 hash-chained `SecurityAuditLogger`. | `security/policy.py`, `security/signer.py`, `security/audit.py` |
 | **Availability** | Uses a thread-safe, bounded `CircuitBreaker` (with atomic state transitions, epoch guards, `HALF_OPEN` single-probe recovery, and read-only config properties) plus a separate `UnauthenticatedRateLimiter` keyed by trusted network identity (with a fail-safe dedicated bucket when network identity is unavailable). | `security/circuit_breaker.py` |
 
 ## Layered Architecture (`security/layers/`)
@@ -109,6 +109,7 @@ defense-in-depth/
 │   ├── vault.py             # Fernet encryption-at-rest ConfigVault for JSON configs
 │   ├── signer.py            # Canonical JSON HMAC-SHA256 PayloadSigner
 │   ├── auth.py              # scrypt password hashing & opaque server-side AuthService
+│   ├── audit.py             # Tamper-evident HMAC-chained SecurityAuditLogger & alerting
 │   └── layers/
 │       ├── __init__.py      # Layered control exports
 │       ├── network.py       # Pre-auth SourceRateLimiter (5 req / 10s, bounded)
@@ -123,7 +124,8 @@ defense-in-depth/
 │   ├── test_vault.py        # Fernet round trips, file persistence, tamper/missing-key recovery
 │   ├── test_signer.py       # Canonical signing, tamper/wrong-key checks, recovery, safe logs
 │   ├── test_auth.py         # scrypt hashing, token hashing, expiry, logout, 401 vs 403, logs
-│   └── test_layers.py       # Network pre-auth limit, host boot checks, capabilities, integration
+│   ├── test_layers.py       # Network pre-auth limit, host boot checks, capabilities, integration
+│   └── test_audit.py        # HMAC chain, tampering, restart fail-closed, >10/min alert, redaction
 │
 ├── examples/
 │   ├── demo.py              # Runnable walkthrough of layered decorator defenses
@@ -161,7 +163,7 @@ Copy `.env.example` to `.env` (already excluded by `.gitignore`) or export these
 | `DEBUG` | `security/layers/host.py` | Boolean flag (`true`/`false`/`1`/`0`/`yes`/`no`); **must not be `True` in `production`**. |
 | `SECURITY_VAULT_KEY` | `security/vault.py` | URL-safe base64-encoded 32-byte Fernet key (`Fernet.generate_key()`). |
 | `SECURITY_SIGNER_KEY` | `security/signer.py` | Dedicated secret string, at least 32 UTF-8 bytes (separate from vault/log keys). |
-| `SECURITY_LOG_HMAC_KEY` | `security/decorator.py` | Optional dedicated secret string, at least 32 UTF-8 bytes (falls back to ephemeral CSPRNG key). |
+| `SECURITY_LOG_HMAC_KEY` | `security/decorator.py`, `security/audit.py` | Secret string (>= 32 UTF-8 bytes). **Mandatory** for persistent file-backed `SecurityAuditLogger` (no ephemeral fallback); optional ephemeral fallback for in-memory logs only. |
 
 Generate keys locally without committing them:
 
@@ -187,7 +189,7 @@ All three demos use a simulated monotonic clock helper so rate-limit windows, co
 python -m pytest -v
 ```
 
-All **115** automated tests verify exact-type policy validation, `OverflowError`/`NaN`/`Inf` rejection, `client_id` whitespace/control-char rejection, untrusted request-claim isolation, action-spoofing protection, recursive request freezing, `UnauthenticatedRateLimiter` (including fail-safe unknown-network bucketing), atomic `CircuitBreaker` transitions, `HALF_OPEN` single-probe concurrency, epoch race protection, bounded LRU eviction, log throttling, HMAC-SHA256 key validation and fingerprint consistency, structured JSON injection escaping, shared breakers, exception propagation, Fernet encryption-at-rest (`ConfigVault`), deterministic HMAC-SHA256 payload signing/verification (`PayloadSigner`), `scrypt` password hashing + opaque server-side sessions (`AuthService`, 401 vs. 403), and the Network/Host/Application layered controls (`SourceRateLimiter` pre-auth gating, boot-time `DEBUG=True` rejection, capability least privilege).
+All **135** automated tests verify exact-type policy validation, `OverflowError`/`NaN`/`Inf` rejection, `client_id` whitespace/control-char rejection, untrusted request-claim isolation, action-spoofing protection, recursive request freezing, `UnauthenticatedRateLimiter` (including fail-safe unknown-network bucketing), atomic `CircuitBreaker` transitions, `HALF_OPEN` single-probe concurrency, epoch race protection, bounded LRU eviction, log throttling, HMAC-SHA256 key validation and fingerprint consistency, structured JSON injection escaping, shared breakers, exception propagation, Fernet encryption-at-rest (`ConfigVault`), deterministic HMAC-SHA256 payload signing/verification (`PayloadSigner`), `scrypt` password hashing + opaque server-side sessions (`AuthService`, 401 vs. 403), Network/Host/Application layered controls (`SourceRateLimiter` pre-auth gating, boot-time `DEBUG=True` rejection, capability least privilege), and tamper-evident audit logging (`SecurityAuditLogger` HMAC chain, fail-closed restart verification, >10/min sliding-window alerting, nested secret redaction).
 
 ## Example Input and Output
 
@@ -260,6 +262,23 @@ identity = auth.verify_session(token, network_id="198.51.100.1")
 
 # Pass server-verified identity into @secure_action (AuthZ is checked separately).
 # Call auth.logout(token) or auth.revoke_user_sessions("alice") to revoke.
+```
+
+### Tamper-Evident Security Audit Trail (`SecurityAuditLogger`)
+
+```python
+from security import SecurityAuditLogger, secure_action, verify_audit_log
+
+# Persistent file-backed logging requires a stable SECURITY_LOG_HMAC_KEY (>= 32 bytes).
+with SecurityAuditLogger(log_path="audit.jsonl") as audit:
+    @secure_action(policy, expected_action="delete_user", audit_logger=audit)
+    def delete_user(request):
+        return {"allowed": True, "status_code": 200}
+
+    # On the 11th auth/authz failure from a single source within 60 seconds,
+    # a CRITICAL `security_alert` entry is appended to the HMAC-chained log.
+    check = verify_audit_log("audit.jsonl")
+    assert check.valid is True
 ```
 
 ### Actual Demo Output
@@ -346,6 +365,13 @@ INFO | security.decorator | {"event":"authorization_success","operation":"main.<
   - `SourceRateLimiter` stores state in process memory (single-process only); multi-worker deployments require Redis or edge/WAF rate limiting.
   - `validate_host_environment()` confirms env-var presence and cryptographic key format only—it does **not** prove secrets are securely stored at rest (use a KMS/HSM/Secrets Manager in production).
   - See [THREAT_MODEL.md](THREAT_MODEL.md) for full residual risk analysis.
+- **Security Audit Trail Caveats (`security/audit.py`):**
+  - **Tamper-evident, not immutable:** A local append-only JSONL file with HMAC-SHA256 chaining *detects* edits, deletions, reordering, and malformed entries after the fact, but cannot *prevent* a privileged host attacker from modifying or deleting the file. True immutability requires external WORM storage or a remote SIEM.
+  - **Key management, correlation & restart behavior:** Persistent file-backed logging requires a stable `SECURITY_LOG_HMAC_KEY` (or explicit `hmac_key >= 32` bytes) and refuses ephemeral fallback. To correlate `client_ref`/`network_ref` between `security.decorator` logs and `SecurityAuditLogger` entries, configure the same `SECURITY_LOG_HMAC_KEY` (or pass the same explicit key bytes to both). On restart, `SecurityAuditLogger` performs a single-pass read verifying the trailing newline, exact schema, field types, and full HMAC chain—failing closed with `AuditIntegrityError` rather than silently appending to a corrupted chain.
+  - **Write failures & `fsync` durability:** Audit entries write directly to an owned UTF-8 handle (avoiding global logging-registry growth and silent `handleError()` swallowing). A failed write/flush halts further appends and leaves `sequence`/`prev_hash` unchanged; `last_alert_at` is stamped only after a `security_alert` record persists. When an opt-in `audit_logger` fails to persist inside `secure_action()`, `AuditError` or `AuditIntegrityError` propagates fail-closed—application callers should handle these exceptions explicitly. Optional `fsync_on_write=True` calls `os.fsync()` (plus best-effort POSIX parent-directory sync on file creation), though it adds I/O latency and still cannot guarantee crash atomicity on drives with volatile write caches or against mid-line power loss.
+  - **Automatic redaction is defense-in-depth only:** `redact_sensitive_data()` covers sensitive key names (including passwords, tokens, JWT/OTP/TOTP/MFA/recovery codes, session IDs, CSRF/XSRF tokens, passphrases, card numbers, PINs, auth headers, and key fields) and known value patterns (`scrypt$`, `Bearer`, PEM headers, Fernet tokens). Callers must **never** rely exclusively on automatic redaction to protect raw secrets.
+  - **Startup TOCTOU, tail truncation & multi-process limits:** A narrow TOCTOU window exists between startup verification and opening the file handle, and multi-process writes to the same file are not synchronized. Deleting the newest *N* entries leaves a valid prefix unless `(sequence, entry_mac)` is periodically anchored externally.
+  - **Single-process alert state:** Sliding-window failure counters (`> 10` auth/authz failures per 60s per source) reside in memory and are not shared across multiple workers or hosts.
 - **Not production-ready:** Missing distributed state, automated key rotation (`MultiFernet` / `kid` tagging), asymmetric signing, MFA/login throttling, async support, and SIEM/OpenTelemetry integration.
 
 ## Future Improvements
