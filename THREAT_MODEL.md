@@ -14,6 +14,7 @@
 | **Signed JSON payloads** | Integrity, Authenticity | `PayloadSigner` (canonical JSON + HMAC-SHA256 + `hmac.compare_digest()`) |
 | **Cryptographic keys** (`SECURITY_VAULT_KEY`, `SECURITY_SIGNER_KEY`, `SECURITY_LOG_HMAC_KEY`) | Confidentiality, Integrity | Separate environment variables, boot-time validation, redacted `__repr__`, never logged |
 | **Audit logs** | Integrity, Privacy | Direct UTF-8 stream/file-handle writes isolated from app logs (logical `security.audit` channel, `propagate=False`), HMAC-SHA256 hash chain over canonical JSON, recursive secret redaction, fail-closed integrity verification, and log throttling |
+| **Stored application records** | Integrity, Authenticity | `CryptographicIntegrityGate` enforcing HMAC-SHA256 over canonical JSON (`record_id`, `schema_version`, `data`) at the `RecordStorage` boundary, immutable `KeyRegistry`, defensive snapshots, and fail-closed `SecurityAuditLogger` integration |
 | **Process CPU & memory** | Availability | Bounded `OrderedDict` LRU caches (`CircuitBreaker`, `UnauthenticatedRateLimiter`, `SourceRateLimiter`, `AuthService`), `scrypt` length bounds, snapshot depth limits |
 
 ---
@@ -97,6 +98,21 @@ flowchart LR
   - *Mitigation / Limitation:* `redact_sensitive_data()` recursively scrubs sensitive key names and secret value patterns before serialization and MAC calculation; `source_ref` and `user_ref` store HMAC-SHA256 fingerprints only. **Callers must never rely exclusively on automatic redaction to protect raw secrets** (arbitrary secrets under innocent key names cannot all be detected heuristically).
 - **Undetected brute-force / authorization-probing bursts:** Slow-burn or burst authentication/authorization failures across endpoints.
   - *Mitigation:* Sliding-window detector alerts with a chained `CRITICAL` `security_alert` on the **11th** auth/authz failure from a single source within 60 seconds (with alert deduplication and a fail-safe bucket for missing `source_id`).
+
+### Cryptographic Integrity Gate Threats (`security/layers/integrity.py`)
+- **Storage tampering, corruption, or non-JSON injection:** An attacker with write access to the database/store alters record payloads, injects `NaN`/`Inf` or unsupported objects, or corrupts signatures.
+  - *Mitigation:* Storage is treated as untrusted. `CryptographicIntegrityGate.read_verified(record_id)` fetches the envelope, validates strict JSON types and exact 64-char hex signatures (normalized consistently), snapshots the data **before** computing HMAC-SHA256 via `canonical_json_bytes()` + `hmac.compare_digest()`, and returns a fresh defensive copy of the exact verified snapshot.
+- **Record substitution / schema confusion:** Moving a validly signed envelope from `record_id="B"` into slot `"A"`, or returning `schema_version=1` when `2` is expected.
+  - *Mitigation:* `record_id`, `schema_version`, and `data` are all bound inside the signed canonical payload; read checks enforce exact match against the requested `record_id` and optional `expected_schema_version`.
+- **Compromised or retired signing keys:** Continuing to trust a compromised key or signing new data with a retired key.
+  - *Mitigation:* Immutable `KeyRegistry` enforces **exactly one `active` key** (only `active` may sign). `retired` keys may verify legacy records during migration; `revoked` keys are rejected for both signing and verification with zero fallback.
+- **Rollback / replay of older valid records (Limitation):** Replacing a current record with an entire older, validly signed snapshot for the same `record_id` and `schema_version` passes HMAC verification.
+  - *Residual Risk / Mitigation:* HMAC alone **cannot** detect rollback. Deployments requiring rollback protection must add trusted monotonic version counters or externally anchored checkpoints (e.g., WORM storage, consensus log, or KMS/HSM counter).
+- **Silent migration corruption or concurrent race:** Updating a record before verifying it, or overwriting a concurrent update during key rotation.
+  - *Mitigation:* `migrate_record()` verifies first, handles valid `{}` records, re-signs with the active key, and calls atomic `compare_and_replace()` under an `RLock()`. Any verification error, CAS conflict, or storage exception leaves original storage untouched.
+- **Audit failure bypass / secret leakage:** Suppressing tamper alerts when logging fails or leaking keys/signatures/payloads into logs.
+  - *Mitigation / Note:* `audit_logger` is explicitly optional (`None` disables audit trails/alerting while preserving fail-closed integrity rejections). When configured, distinct failure categories (`INVALID_SIGNATURE`, `UNKNOWN_KEY`, `REVOKED_KEY`, `INVALID_FORMAT`, `INVALID_RECORD`, `KEY_CONFIGURATION_FAILURE`, `AUDIT_FAILURE`) emit safe metadata only via `SecurityAuditLogger.record_event()`. If audit persistence fails, `AuditPersistenceError` is raised with exception chaining (`__cause__`) and unverified data is never returned.
+- **Direct storage bypass, key encapsulation & single-process locking:** Application code must access records solely through `CryptographicIntegrityGate`, never raw `RecordStorage`. Public `KeyRegistry` APIs return secret-free `PublicKeyInfo` descriptors rather than raw key bytes, and `SignedRecord` stores a deeply frozen snapshot internally while returning fresh defensive copies from `.data`. These are Python encapsulation safeguards (not isolation against malicious code executing inside the same process). All gate reads, writes, rotations, revocations, and migrations serialize end-to-end under a single-process `threading.RLock()` for consistent linearizable registry snapshots.
 
 ## 4. Weak Link in the Previous Educational Architecture
 

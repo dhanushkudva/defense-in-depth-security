@@ -45,6 +45,7 @@ The repository implements three composable Defense-in-Depth layers reusing the e
 | **Network** | `security/layers/network.py` | Thread-safe, bounded `SourceRateLimiter` (default **5 requests / 10s** per validated source via `time.monotonic()`) executed **before** authentication. Single-process in-memory only. |
 | **Host** | `security/layers/host.py` | Boot-time `validate_host_environment()` / `assert_host_ready()`: rejects `DEBUG=True` when `APP_ENV=production`, checks required security env vars, validates keys via `ConfigVault`, `PayloadSigner`, and `validate_log_hmac_key`, and fails closed with `exit_code=1` without printing secrets. |
 | **Application** | `security/layers/application.py` | `secure_layered_action()` composes `SourceRateLimiter` → AuthN → `secure_action` with an explicit, mandatory `required_capability` (least privilege; never trusted from `request`). |
+| **Integrity Gate** | `security/layers/integrity.py` | Storage-boundary `CryptographicIntegrityGate` with immutable `KeyRegistry` (single `active`, `retired`, `revoked`), canonical JSON HMAC-SHA256 verification (`canonical_json_bytes` + `hmac.compare_digest()`), atomic `compare_and_replace` migration, defensive snapshots, and fail-closed `SecurityAuditLogger` integration. |
 
 ### Request Execution Order
 
@@ -114,7 +115,8 @@ defense-in-depth/
 │       ├── __init__.py      # Layered control exports
 │       ├── network.py       # Pre-auth SourceRateLimiter (5 req / 10s, bounded)
 │       ├── host.py          # Boot-time APP_ENV / DEBUG / vault key validation
-│       └── application.py   # secure_layered_action (network + capability least privilege)
+│       ├── application.py       # secure_layered_action (network + capability least privilege)
+│       └── integrity.py         # Storage-boundary CryptographicIntegrityGate & KeyRegistry
 │
 ├── tests/
 │   ├── __init__.py
@@ -125,12 +127,14 @@ defense-in-depth/
 │   ├── test_signer.py       # Canonical signing, tamper/wrong-key checks, recovery, safe logs
 │   ├── test_auth.py         # scrypt hashing, token hashing, expiry, logout, 401 vs 403, logs
 │   ├── test_layers.py       # Network pre-auth limit, host boot checks, capabilities, integration
-│   └── test_audit.py        # HMAC chain, tampering, restart fail-closed, >10/min alert, redaction
+│   ├── test_audit.py        # HMAC chain, tampering, restart fail-closed, >10/min alert, redaction
+│   └── test_integrity.py    # Integrity gate, key lifecycle, CAS migration, rollback/audit limits
 │
 ├── examples/
 │   ├── demo.py              # Runnable walkthrough of layered decorator defenses
 │   ├── auth_demo.py         # Runnable walkthrough of AuthN (401) vs AuthZ (403)
-│   └── demo_layers.py       # Runnable walkthrough of Network, Host & Application layers
+│   ├── demo_layers.py       # Runnable walkthrough of Network, Host & Application layers
+│   └── demo_integrity.py    # Runnable walkthrough of storage-boundary Integrity Gate
 │
 ├── THREAT_MODEL.md          # Assets, trust boundaries, threats, weak link & residual risks
 ├── .env.example             # Placeholder-only environment variable template
@@ -179,9 +183,10 @@ python -c "import secrets; print('SECURITY_LOG_HMAC_KEY=' + secrets.token_urlsaf
 python examples/demo.py
 python examples/auth_demo.py
 python examples/demo_layers.py
+python examples/demo_integrity.py
 ```
 
-All three demos use a simulated monotonic clock helper so rate-limit windows, cooldown recovery, and session expiration complete immediately.
+All demos use deterministic monotonic clocks (or in-memory storage) so rate-limit windows, cooldown recovery, session expiration, and integrity verification complete immediately.
 
 ## How to Execute Tests
 
@@ -189,7 +194,7 @@ All three demos use a simulated monotonic clock helper so rate-limit windows, co
 python -m pytest -v
 ```
 
-All **135** automated tests verify exact-type policy validation, `OverflowError`/`NaN`/`Inf` rejection, `client_id` whitespace/control-char rejection, untrusted request-claim isolation, action-spoofing protection, recursive request freezing, `UnauthenticatedRateLimiter` (including fail-safe unknown-network bucketing), atomic `CircuitBreaker` transitions, `HALF_OPEN` single-probe concurrency, epoch race protection, bounded LRU eviction, log throttling, HMAC-SHA256 key validation and fingerprint consistency, structured JSON injection escaping, shared breakers, exception propagation, Fernet encryption-at-rest (`ConfigVault`), deterministic HMAC-SHA256 payload signing/verification (`PayloadSigner`), `scrypt` password hashing + opaque server-side sessions (`AuthService`, 401 vs. 403), Network/Host/Application layered controls (`SourceRateLimiter` pre-auth gating, boot-time `DEBUG=True` rejection, capability least privilege), and tamper-evident audit logging (`SecurityAuditLogger` HMAC chain, fail-closed restart verification, >10/min sliding-window alerting, nested secret redaction).
+All **174** automated tests verify exact-type policy validation, `OverflowError`/`NaN`/`Inf` rejection, `client_id` whitespace/control-char rejection, untrusted request-claim isolation, action-spoofing protection, recursive request freezing, `UnauthenticatedRateLimiter` (including fail-safe unknown-network bucketing), atomic `CircuitBreaker` transitions, `HALF_OPEN` single-probe concurrency, epoch race protection, bounded LRU eviction, log throttling, HMAC-SHA256 key validation and fingerprint consistency, structured JSON injection escaping, shared breakers, exception propagation, Fernet encryption-at-rest (`ConfigVault`), deterministic HMAC-SHA256 payload signing/verification (`PayloadSigner`), `scrypt` password hashing + opaque server-side sessions (`AuthService`, 401 vs. 403), Network/Host/Application layered controls (`SourceRateLimiter` pre-auth gating, boot-time `DEBUG=True` rejection, capability least privilege), tamper-evident audit logging (`SecurityAuditLogger` HMAC chain, fail-closed restart verification, >10/min sliding-window alerting, nested secret redaction), and the storage-boundary `CryptographicIntegrityGate` (immutable `KeyRegistry`, key rotation/revocation, atomic CAS migration, snapshot isolation, audit fail-closed).
 
 ## Example Input and Output
 
@@ -372,6 +377,11 @@ INFO | security.decorator | {"event":"authorization_success","operation":"main.<
   - **Automatic redaction is defense-in-depth only:** `redact_sensitive_data()` covers sensitive key names (including passwords, tokens, JWT/OTP/TOTP/MFA/recovery codes, session IDs, CSRF/XSRF tokens, passphrases, card numbers, PINs, auth headers, and key fields) and known value patterns (`scrypt$`, `Bearer`, PEM headers, Fernet tokens). Callers must **never** rely exclusively on automatic redaction to protect raw secrets.
   - **Startup TOCTOU, tail truncation & multi-process limits:** A narrow TOCTOU window exists between startup verification and opening the file handle, and multi-process writes to the same file are not synchronized. Deleting the newest *N* entries leaves a valid prefix unless `(sequence, entry_mac)` is periodically anchored externally.
   - **Single-process alert state:** Sliding-window failure counters (`> 10` auth/authz failures per 60s per source) reside in memory and are not shared across multiple workers or hosts.
+- **Cryptographic Integrity Gate Caveats (`security/layers/integrity.py`):**
+  - **No rollback/replay detection from HMAC alone:** A valid HMAC-SHA256 proves a record was signed by an active or retired key for its `record_id` and `schema_version`, but **cannot** detect replacement with an older, previously valid record. Preventing rollback requires trusted monotonic versions or externally protected checkpoints (e.g., WORM logs or hardware counters).
+  - **Storage adapter & access boundary:** Application components **must** read and write records exclusively through `CryptographicIntegrityGate` rather than accessing `RecordStorage` directly (though Python cannot prevent deliberate code holding a reference to the raw adapter from bypassing the gate). The repository ships a thread-safe `InMemoryRecordStorage` adapter implementing `RecordStorage`; persistent adapters (PostgreSQL, SQLite, DynamoDB, etc.) must implement `compare_and_replace()` with a transaction or conditional write so concurrent migrations stay atomic.
+  - **Optional audit logging & fail-closed behavior:** `audit_logger` is intentionally optional (`None` by default). Omitting it still enforces fail-closed integrity verification, **but** disables tamper-evident audit trails and alerting for integrity failures. When configured, failures emit safe metadata only (`failure_category`, `timestamp`, valid `record_id`/`key_id`/`correlation_id`); secrets, signatures, and payloads are never logged. If audit persistence fails, `AuditPersistenceError` is raised with the underlying error chained (`__cause__`) and unverified data is never returned.
+  - **Concurrency, encapsulation & immutability:** All gate operations (`write_record`, `read_verified`, `read_verified_record`, `rotate_key`, `revoke_key`, `migrate_record`) serialize end-to-end under a single-process `threading.RLock()` so reads observe one consistent linearizable registry snapshot (not distributed across processes). Public `KeyRegistry` inspection APIs return secret-free `PublicKeyInfo` descriptors (never raw key bytes), `SignedRecord` stores a deeply frozen internal snapshot and returns fresh detached `.data` copies, and `KeyRegistry` blocks attribute reassignment/deletion via `__setattr__`/`__delattr__`. As always in Python, these are encapsulation safeguards—not protection against malicious code running inside the same process (e.g., `object.__setattr__()` or private-attribute inspection).
 - **Not production-ready:** Missing distributed state, automated key rotation (`MultiFernet` / `kid` tagging), asymmetric signing, MFA/login throttling, async support, and SIEM/OpenTelemetry integration.
 
 ## Future Improvements
